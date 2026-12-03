@@ -12,6 +12,21 @@ export const defaultStateDir = join(
 export const isNativeSessionId = (value) => typeof value === "string" &&
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 
+const isDigest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const validPrefix = (value) => value && Number.isSafeInteger(value.length) &&
+  value.length > 0 && isDigest(value.digest);
+const validCheckpoint = (value) => value && isNativeSessionId(value.sessionId) &&
+  validPrefix(value) && (value.nativeAnchor === undefined || isNativeSessionId(value.nativeAnchor));
+const validPending = (value) => value && isNativeSessionId(value.sessionId) &&
+  isNativeSessionId(value.messageId) && isDigest(value.fingerprint) &&
+  ["prepared", "submitted", "awaiting_tools", "tool_results_submitted"].includes(value.phase) &&
+  Array.isArray(value.toolCallIds) && value.toolCallIds.every((id) => typeof id === "string") &&
+  validPrefix(value.requestPrefix) && (value.phase !== "awaiting_tools" || validPrefix(value.toolPrefix)) &&
+  value.operation?.fingerprint === value.fingerprint &&
+  (value.operation.id === undefined || isDigest(value.operation.id));
+const validReceipt = (value) => value && isDigest(value.id) && isDigest(value.fingerprint) &&
+  (value.failureCode === undefined || typeof value.failureCode === "string" && /^[\w-]{1,64}$/.test(value.failureCode));
+
 export function createSessionIndex(root) {
   const index = join(root, "index");
   const entry = (key) => join(index, `${key}.json`);
@@ -21,25 +36,30 @@ export function createSessionIndex(root) {
       await mkdir(path, { recursive: true, mode: 0o700 });
       return path;
     },
-    async completed(key) {
+    async read(key) {
       let state;
       try {
         state = JSON.parse(await readFile(entry(key), "utf8"));
       } catch (error) {
-        if (error.code === "ENOENT" || error instanceof SyntaxError) return null;
+        if (error.code === "ENOENT") return { completed: null, inFlight: null, receipts: [] };
         throw error;
       }
-      if (state?.version !== 1 || state.stage !== "complete" || !isNativeSessionId(state.sessionId) ||
-        !Number.isSafeInteger(state.length) || state.length < 1 ||
-        typeof state.digest !== "string" || !/^[a-f0-9]{64}$/.test(state.digest)) return null;
-      return state;
+      if (state?.version === 1) {
+        return { completed: state.stage === "complete" && validCheckpoint(state) ? state : null,
+          inFlight: null, receipts: [] };
+      }
+      if (state?.version !== 2 || !(state.completed === null || validCheckpoint(state.completed)) ||
+        !(state.inFlight === null || validPending(state.inFlight)) ||
+        !Array.isArray(state.receipts) || !state.receipts.every(validReceipt)) {
+        throw new Error("Invalid Qoder session index record");
+      }
+      return { completed: state.completed, inFlight: state.inFlight, receipts: state.receipts };
     },
-    async write(key, sessionId, completed) {
+    async write(key, state) {
       await mkdir(index, { recursive: true, mode: 0o700 });
       const temporary = join(index, `${key}.${randomUUID()}.tmp`);
-      const state = { version: 1, sessionId, stage: completed ? "complete" : "pending", ...completed };
       try {
-        await writeFile(temporary, JSON.stringify(state), { flag: "wx", mode: 0o600 });
+        await writeFile(temporary, JSON.stringify({ version: 2, ...state }), { flag: "wx", mode: 0o600 });
         await rename(temporary, entry(key));
       } catch (error) {
         await unlink(temporary).catch(() => {});

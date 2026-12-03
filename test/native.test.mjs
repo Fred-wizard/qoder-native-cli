@@ -99,7 +99,7 @@ function fixture(run, userId = auth.uid, stateDir = null, beforeSwitch, transcri
   const bridge = createNativeBridge({ sdk, stateDir, cli: () => "fixture-cli" });
   const ask = (
     messages,
-    { session = "fixture-session", model = "qmodel_latest", stream = false, includeTools = true, wire = "chat" } = {},
+    { session = "fixture-session", model = "qmodel_latest", stream = false, includeTools = true, wire = "chat", system, account = auth } = {},
   ) =>
     bridge(
       wire === "messages" ? "https://example.invalid/v1/messages" : url,
@@ -109,6 +109,7 @@ function fixture(run, userId = auth.uid, stateDir = null, beforeSwitch, transcri
           model,
           messages,
           stream,
+          ...(system && { system }),
           ...(includeTools && {
             tools: wire === "messages"
               ? [{ name: "read_marker", description: "Read the test result.", input_schema: schema }]
@@ -116,10 +117,34 @@ function fixture(run, userId = auth.uid, stateDir = null, beforeSwitch, transcri
           }),
         }),
       },
-      auth,
+      account,
     );
   return { ask, state, close: bridge.close };
 }
+
+test("a pruned active tool round remains bound to its account, chat and original model", async (t) => {
+  const { ask, state, close } = fixture(async function* ({ call, model }) {
+    assert.equal(model, "qmodel_latest");
+    const result = await call({ name: "read_marker", arguments: { name: "sample" } });
+    yield { type: "result", subtype: "success", result: result.content[0].text };
+  });
+  t.after(close);
+  const first = await (await ask([initial], { system: "Original context" })).json();
+  const assistant = first.choices[0].message;
+  const id = assistant.tool_calls[0].id;
+  const result = { role: "tool", tool_call_id: id, content: "Pruned result" };
+  const pruned = [assistant, result];
+  await assert.rejects(ask(pruned, { session: "other-chat", system: "Original context" }), { code: "tool_result_mismatch" });
+  await assert.rejects(ask(pruned, { account: { type: "oauth", uid: "other-account" }, system: "Original context" }), { code: "tool_result_mismatch" });
+  await assert.rejects(ask([assistant, result, result], { system: "Original context" }), { code: "tool_result_mismatch" });
+  await assert.rejects(ask([assistant, result, { role: "tool", tool_call_id: "unknown", content: "mixed" }],
+    { system: "Original context" }), { code: "tool_result_mismatch" });
+  const reply = await (await ask(pruned, { model: "qfmodel", system: "Updated context", includeTools: false })).json();
+  assert.equal(reply.model, "qmodel_latest");
+  assert.equal(reply.choices[0].message.content, "Pruned result");
+  assert.equal(state.starts, 1);
+  assert.deepEqual(state.modelSwitches, []);
+});
 
 test("new chat, follow-up, model switch and tool result keep the original SDK query", async (t) => {
   const { ask, state, close } = fixture(async function* ({ turn, message, model, call }) {
@@ -393,7 +418,7 @@ test("a reloaded bridge uses official resume and sends only the new turn", async
   const { nativeId, cwd } = first.state.launches[0];
   const [indexName] = await readdir(join(stateDir, "index"));
   const saved = await readFile(join(stateDir, "index", indexName), "utf8");
-  assert.equal(JSON.parse(saved).sessionId, nativeId);
+  assert.equal(JSON.parse(saved).completed.sessionId, nativeId);
   assert.doesNotMatch(saved, /Read the marker|Remembered|fixture-account|fixture-session/);
   await first.close();
 

@@ -44,6 +44,72 @@ function toolMismatch() {
   );
 }
 
+function recoveryDetails({ sessionId, messageId, phase, toolCallIds }) {
+  return { sessionId, messageId, phase, toolCallIds };
+}
+
+function turnError(code, message, inFlight, native) {
+  const error = new BridgeError(409, code, message);
+  if (inFlight) error.recovery = { ...recoveryDetails(inFlight), native };
+  return error;
+}
+
+async function observeNative(manager, inFlight) {
+  if (!inFlight) return { status: "not_checked" };
+  try {
+    const dir = await manager.workspace(true);
+    const saved = await manager.sdk.getSessionInfo(inFlight.sessionId, { dir });
+    if (saved?.sessionId !== inFlight.sessionId) return { status: "missing" };
+    const messages = await manager.sdk.getSessionMessages(inFlight.sessionId, { dir, view: "historical" });
+    const prompt = messages.findIndex(({ uuid }) => uuid === inFlight.messageId);
+    const tail = messages.at(-1);
+    const terminal = prompt >= 0 && prompt < messages.length - 1 && tail?.type === "assistant" &&
+      !tail.parent_tool_use_id && !tail.parent_agent_id && !tail.isApiErrorMessage &&
+      ["end_turn", "stop", "stop_sequence", "max_tokens"].includes(tail.message?.stop_reason) &&
+      Array.isArray(tail.message?.content) && !tail.message.content.some(({ type }) => type === "tool_use");
+    return { status: "present", promptRecorded: prompt >= 0, terminal: terminal ? { uuid: tail.uuid,
+      text: tail.message.content.filter(({type}) => type === "text").map(({text}) => text).join("") } : null };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
+function publicNative({ status, promptRecorded, terminal }) {
+  return { status, ...(status === "present" && { promptRecorded, terminalRecorded: !!terminal }) };
+}
+
+function reconcileCompleted(state, spec, terminal) {
+  const pending = state.inFlight;
+  if (!terminal || !isNativeSessionId(terminal.uuid) || pending.phase === "awaiting_tools" ||
+    !pending.requestPrefix || spec.results.length) return null;
+  const { length, digest: fingerprint } = pending.requestPrefix;
+  const reply = spec.messages[length];
+  if (spec.messages.length <= length + 1 || reply?.role !== "assistant" || reply.calls ||
+    digest(spec.messages.slice(0, length)) !== fingerprint ||
+    digest(reply.content) !== digest(terminal.text ? [{ type: "text", text: terminal.text }] : [])) return null;
+  const receipts = pending.operation?.id ? [...state.receipts, pending.operation].slice(-32) : state.receipts;
+  return { completed: { sessionId: pending.sessionId, length: length + 1,
+    digest: digest(spec.messages.slice(0, length + 1)), nativeAnchor: terminal.uuid }, inFlight: null, receipts };
+}
+
+function checkOperation(state, operation, active) {
+  if (!operation.id) return;
+  const receipt = state.receipts.find((entry) => entry.id === operation.id);
+  const pending = state.inFlight?.operation?.id === operation.id ? state.inFlight : null;
+  const previous = receipt ?? pending?.operation;
+  if (!previous) return;
+  if (previous.fingerprint !== operation.fingerprint) {
+    throw turnError("qoder_operation_conflict", "This operation ID was already used with a different request.");
+  }
+  if (receipt?.failureCode) {
+    const error = turnError("qoder_turn_already_failed", "The original operation already returned a Qoder error.");
+    error.previousErrorCode = receipt.failureCode;
+    throw error;
+  }
+  if (receipt) throw turnError("qoder_turn_already_completed", "This operation already completed.");
+  if (active) throw turnError("qoder_turn_in_progress", "This operation is still running.", pending);
+}
+
 function completedToolRound(spec) {
   const calls = spec.messages.findLast(
     (message) => message.role === "assistant",
@@ -71,13 +137,14 @@ function sdkContent(content) {
 }
 
 class Session {
-  constructor(manager, key, spec, uid, persistent) {
+  constructor(manager, key, spec, uid, persistent, state) {
     Object.assign(this, {
       manager,
       key,
       spec,
       uid,
       persistent,
+      state,
       pending: new Map(),
       input: [],
       abortController: new AbortController(),
@@ -90,7 +157,20 @@ class Session {
         await new Promise((resolve) => {
           this.wake = resolve;
         });
-      if (!this.closed) yield this.input.shift();
+      if (this.closed || !this.input.length) continue;
+      const { message, replayedMessages, newMessages } = this.input.shift();
+      if (this.persistent) {
+        try {
+          await this.markPending("submitted");
+        } catch {
+          this.fail(new BridgeError(502, "qoder_session_index_failed", "Could not record dispatch to Qoder."));
+          return;
+        }
+      }
+      if (this.closed) return;
+      this.manager.trace({ event: "sdk_user_message", sessionId: this.nativeId,
+        messageId: message.uuid, replayedMessages, newMessages });
+      yield message;
     }
   }
 
@@ -141,17 +221,31 @@ class Session {
       ![...this.pending.values()].some((call) => !call.sent)
     )
       return;
-    this.toolTimer = setTimeout(() => {
-      this.toolTimer = null;
-      if (!this.view) return;
-      for (const call of this.pending.values()) {
-        if (call.sent) continue;
-        call.sent = true;
-        this.view.tool(call);
+    const timer = setTimeout(async () => {
+      const offered = [...this.pending.values()].filter((call) => !call.sent);
+      try {
+        if (!this.view || !offered.length) return;
+        if (this.persistent) {
+          const assistant = { ...this.view.assistant(), calls: offered.map(({ id, name, args }) => ({ id, name, args })) };
+          const prefix = [...this.spec.messages, assistant];
+          await this.markPending("awaiting_tools", offered.map(({ id }) => id), true,
+            { length: prefix.length, digest: digest(prefix) });
+        }
+        if (!this.view) return;
+        if (this.toolTimer === timer) this.toolTimer = null;
+        for (const call of offered) {
+          call.sent = true;
+          this.view.tool(call);
+        }
+        this.awaitingTools = true;
+        await this.finish("tool_calls");
+      } catch {
+        this.fail(new BridgeError(502, "qoder_session_index_failed", "Could not record the pending tool calls."));
+      } finally {
+        if (this.toolTimer === timer) this.toolTimer = null;
       }
-      this.awaitingTools = true;
-      this.finish("tool_calls");
     }, 80);
+    this.toolTimer = timer;
   }
 
   async start(signal) {
@@ -270,29 +364,50 @@ class Session {
   }
 
   async prepareHistory(cwd) {
-    const state = await this.manager.index.completed(this.key);
+    const { completed: state, inFlight } = this.state;
     const messages = this.spec.messages;
-    if (!this.spec.results.length && state && state.length < messages.length &&
+    if (!this.spec.results.length && state && (!inFlight || inFlight.phase === "prepared") && state.length < messages.length &&
       digest(messages.slice(0, state.length)) === state.digest) {
       const saved = await this.manager.sdk.getSessionInfo(state.sessionId, { dir: cwd });
-      if (saved?.sessionId === state.sessionId) {
+      const tailMatches = saved?.sessionId === state.sessionId && (!state.nativeAnchor ||
+        (await this.manager.sdk.getSessionMessages(state.sessionId,
+          { dir: cwd, view: "historical" })).at(-1)?.uuid === state.nativeAnchor);
+      if (saved?.sessionId === state.sessionId && tailMatches) {
         this.nativeId = state.sessionId;
         this.resuming = true;
         this.history = messages.slice(0, state.length);
+        this.manager.trace({ event: "resume", sessionId: this.nativeId, historyMessages: state.length });
         return;
       }
     }
     this.nativeId = randomUUID();
   }
 
-  async writeCheckpoint(completed) {
-    const write = this.manager.index.write(this.key, this.nativeId, completed);
+  async writeState(state) {
+    const write = this.manager.index.write(this.key, state);
     this.indexWrite = write;
     try {
       await write;
+      this.state = state;
     } finally {
       if (this.indexWrite === write) this.indexWrite = null;
     }
+  }
+
+  async markPending(phase, toolCallIds = this.state.inFlight?.toolCallIds ?? [], acknowledge = false, toolPrefix) {
+    const receipts = acknowledge ? this.receipts() : this.state.receipts;
+    await this.writeState({ ...this.state, receipts, inFlight: {
+      sessionId: this.nativeId, messageId: this.messageId, phase, toolCallIds,
+      fingerprint: this.operation.fingerprint, operation: this.operation,
+      requestPrefix: { length: this.spec.messages.length, digest: digest(this.spec.messages) },
+      ...(toolPrefix && { toolPrefix }),
+    }});
+  }
+
+  receipts(failureCode) {
+    if (!this.operation?.id) return this.state.receipts;
+    const receipt = { ...this.operation, ...(failureCode && { failureCode }) };
+    return [...this.state.receipts.filter((item) => item.id !== receipt.id), receipt].slice(-32);
   }
 
   async checkModel(spec) {
@@ -347,7 +462,7 @@ class Session {
     }
   }
 
-  async begin(spec, signal, fromHistory = false) {
+  async begin(spec, signal, fromHistory = false, operation) {
     if (signal?.aborted) {
       this.close();
       throw new BridgeError(499, "cancelled", "Cancelled by the caller.");
@@ -370,6 +485,8 @@ class Session {
         throw toolMismatch();
     }
     this.spec = spec;
+    this.operation = operation;
+    this.nativeAnchor = null;
     const view = packResponse(spec, () => this.close(true));
     this.view = view;
     this.signal = signal;
@@ -383,6 +500,15 @@ class Session {
     );
     this.heartbeat.unref();
     if (resumeTools) {
+      if (this.persistent) {
+        try { await this.markPending("tool_results_submitted"); }
+        catch {
+          this.close();
+          throw new BridgeError(502, "qoder_session_index_failed", "Could not record the tool results before returning them to Qoder.");
+        }
+        if (this.closed) throw new BridgeError(499, "cancelled", "Cancelled by the caller.");
+      }
+      this.manager.trace({ event: "sdk_tool_results", sessionId: this.nativeId, count: spec.results.length });
       const lastResult = spec.results.at(-1);
       for (const result of spec.results) {
         const call = this.pending.get(result.id);
@@ -405,10 +531,11 @@ class Session {
       }
       this.scheduleTools();
     } else {
+      this.messageId = randomUUID();
       if (this.persistent) {
         try {
           // A crash after dispatch must never make partial CLI history resumable.
-          await this.writeCheckpoint();
+          await this.markPending("prepared", []);
         } catch {
           this.close();
           throw new BridgeError(502, "qoder_session_index_failed", "Could not record the native Qoder session before sending the prompt.");
@@ -442,10 +569,10 @@ class Session {
         ];
       }
       this.input.push({
-        type: "user",
-        message: { role: "user", content },
-        parent_tool_use_id: null,
-        client_composed: true,
+        message: { type: "user", uuid: this.messageId, message: { role: "user", content },
+          parent_tool_use_id: null, client_composed: true },
+        replayedMessages: fromHistory ? newMessages.length : Math.max(0, newMessages.length - 1),
+        newMessages: fromHistory ? 0 : 1,
       });
       this.wake?.();
       this.awaitingTools = false;
@@ -519,6 +646,8 @@ class Session {
       }
     }
     if (item.type === "assistant") {
+      if (isNativeSessionId(item.uuid) && !item.parent_tool_use_id && !item.parent_agent_id &&
+        !item.isApiErrorMessage && !item.isVisibleInTranscriptOnly) this.nativeAnchor = item.uuid;
       for (const block of item.message?.content ?? []) {
         if (
           ["text", "thinking"].includes(block.type) &&
@@ -533,6 +662,10 @@ class Session {
     if (item.is_error || item.subtype !== "success") {
       const error = resultError(item);
       if (this.queuedStatus) error.queue = this.queuedStatus;
+      if (this.persistent && !this.pending.size && !this.state.inFlight?.toolCallIds.length) {
+        return this.writeState({ ...this.state, inFlight: null, receipts: this.receipts(error.code) })
+          .catch(() => {}).finally(() => this.fail(error));
+      }
       return this.fail(error);
     }
     if (this.pending.size)
@@ -570,10 +703,9 @@ class Session {
     this.history = [...this.spec.messages, view.assistant()];
     if (this.persistent && this.confirmedNativeId && reason !== "tool_calls") {
       try {
-        await this.writeCheckpoint({
-          length: this.history.length,
-          digest: digest(this.history),
-        });
+        await this.writeState({ completed: { sessionId: this.nativeId, length: this.history.length,
+          digest: digest(this.history), ...(this.nativeAnchor && { nativeAnchor: this.nativeAnchor }) },
+          inFlight: null, receipts: this.receipts() });
       } catch {
         // A failed checkpoint must not hide an already completed response.
         console.warn("Qoder native session checkpoint could not be saved.");
@@ -595,13 +727,13 @@ class Session {
   }
 
   fail(error, interrupt = false) {
-    this.view?.error(error);
-    this.close(interrupt);
+    this.close(interrupt, error);
   }
 
-  close(interrupt = false) {
+  close(interrupt = false, error = new BridgeError(499, "cancelled", "The Qoder session was closed.")) {
     if (this.closed) return this.closeTask;
     this.closed = true;
+    this.view?.error(error);
     this.releaseView();
     clearTimeout(this.toolTimer);
     for (const [id, call] of this.pending) {
@@ -646,6 +778,9 @@ class Session {
 export function createNativeBridge({
   sdk = officialSdk,
   stateDir = defaultStateDir,
+  trace = process.env.MAGPIE_QODER_TRACE === "1"
+    ? (event) => console.warn(JSON.stringify({ provider: "qoder-native", ...event }))
+    : () => {},
   cli = () =>
     join(
       dirname(require.resolve("@qoder-ai/qodercli/package.json")),
@@ -656,15 +791,21 @@ export function createNativeBridge({
   let workspace;
   const manager = {
     sdk,
+    closed: false,
     index: stateDir ? createSessionIndex(stateDir) : null,
     cli,
     sessions: new Map(),
     closing: new Map(),
     calls: new Map(),
+    preparing: new Map(),
+    trace(event) {
+      try { trace(event); } catch {}
+    },
     workspace: (persistent) => persistent ? manager.index.workspace()
       : (workspace ??= mkdtemp(join(tmpdir(), "qoder-native-"))),
   };
   async function fetchNative(url, init, auth) {
+    if (manager.closed) throw new BridgeError(499, "cancelled", "The Qoder bridge is closed.");
     const uid =
       auth?.type === "oauth" && !auth.lingma ? String(auth.uid ?? "") : "";
     if (!uid)
@@ -679,7 +820,7 @@ export function createNativeBridge({
       init.headers.get("x-magpie-session") ||
       init.headers.get("x-session-id");
     const scope = namedScope || digest([spec.model, spec.system, spec.messages[0]]);
-    const key = digest([
+    let key = digest([
       uid,
       scope,
       spec.system,
@@ -687,17 +828,103 @@ export function createNativeBridge({
       spec.maxTokens,
       spec.tools,
     ]);
+    if (spec.results.length) {
+      const owner = manager.calls.get(spec.results[0].id);
+      if (owner && namedScope && owner.uid === uid && owner.namedScope === namedScope &&
+        spec.results.every((result) => manager.calls.get(result.id) === owner)) {
+        key = owner.key;
+      } else if (spec.results.some((result) => manager.calls.has(result.id))) {
+        throw toolMismatch();
+      }
+    }
+    const persistent = !!namedScope && !!manager.index;
+    const id = init.headers.get("idempotency-key");
+    const operation = { fingerprint: digest(spec), ...(id && { id: digest(id) }) };
+    if (id && (!persistent || id.length > 128)) {
+      throw new BridgeError(400, "invalid_qoder_operation", "An idempotency key requires a named Qoder session and at most 128 characters.");
+    }
+    const recoveryAction = init.headers.get("x-qoder-recovery");
+    if (recoveryAction === "inspect") {
+      if (!persistent) throw new BridgeError(400, "qoder_session_required", "Recovery inspection requires a named Qoder session.");
+      const { completed, inFlight } = await manager.index.read(key);
+      return Response.json({ object: "qoder.recovery",
+        completed: completed ? { sessionId: completed.sessionId, length: completed.length } : null,
+        inFlight: inFlight ? recoveryDetails(inFlight) : null,
+        native: publicNative(await observeNative(manager, inFlight)) });
+    }
+
+    const preparing = manager.preparing.get(key);
+    if (preparing) {
+      if (operation.id && operation.id === preparing.id) {
+        const code = operation.fingerprint === preparing.fingerprint ? "qoder_turn_in_progress" : "qoder_operation_conflict";
+        manager.trace({event: "duplicate_suppressed", outcome: code});
+        throw turnError(code, "This operation is already being prepared.");
+      }
+      throw turnError("qoder_session_busy", "A response is being prepared in this Qoder session.");
+    }
+    manager.preparing.set(key, operation);
+    try {
+      const session = manager.sessions.get(key);
+      if (!session) await manager.closing.get(key);
+      let state = session?.state ?? (persistent ? await manager.index.read(key) : null);
+      const pending = state?.inFlight;
+      const restart = recoveryAction === "restart";
+      if (restart) {
+        const checkpoint = state?.completed;
+        const prefixLength = checkpoint?.length ?? 0;
+        if (session || !pending || pending.phase === "prepared" ||
+          init.headers.get("x-qoder-recovery-message-id") !== pending.messageId ||
+          operation.id && operation.id === pending.operation?.id ||
+          pending.toolCallIds.length > 0 && operation.fingerprint === pending.fingerprint ||
+          spec.results.length || spec.messages.length !== prefixLength + 1 ||
+          spec.messages.at(-1).role !== "user" ||
+          checkpoint && digest(spec.messages.slice(0, prefixLength)) !== checkpoint.digest) {
+          throw turnError("qoder_recovery_conflict", "Restart requires the inspected message ID and a new user turn based on the last completed history.", pending);
+        }
+      }
+      if (state) {
+        checkOperation(state, operation, !!session?.view);
+        const recoveredTools = pending?.phase === "awaiting_tools" && completedToolRound(spec) &&
+          spec.results.length === pending.toolCallIds.length && spec.results.every(result => pending.toolCallIds.includes(result.id)) &&
+          pending.toolPrefix && digest(spec.messages.slice(0, pending.toolPrefix.length)) === pending.toolPrefix.digest;
+        if (!session && pending && pending.phase !== "prepared" && !recoveredTools && !restart) {
+          const native = await observeNative(manager, pending);
+          const reconciled = reconcileCompleted(state, spec, native.terminal);
+          if (!reconciled) {
+            throw turnError("qoder_turn_outcome_unknown", "The previous Qoder operation needs reconciliation. Inspect recovery state before continuing.",
+              pending, publicNative(native));
+          }
+          if (manager.closed) throw new BridgeError(499, "cancelled", "The Qoder bridge is closed.");
+          await manager.index.write(key, reconciled);
+          state = reconciled;
+        }
+      }
+      return await dispatch(key, spec, uid, persistent, state, operation, init.signal, namedScope);
+    } catch (error) {
+      if (["qoder_turn_in_progress", "qoder_turn_already_completed", "qoder_turn_already_failed", "qoder_operation_conflict"].includes(error.code)) {
+        manager.trace({ event: "duplicate_suppressed", outcome: error.code });
+      } else if (error.code === "qoder_turn_outcome_unknown") {
+        manager.trace({ event: "recovery_required", outcome: error.code });
+      }
+      throw error;
+    } finally {
+      manager.preparing.delete(key);
+    }
+  }
+
+  async function dispatch(key, spec, uid, persistent, state, operation, signal, namedScope) {
+    if (manager.closed) throw new BridgeError(499, "cancelled", "The Qoder bridge is closed.");
     let session = manager.sessions.get(key);
     const fromHistory = spec.results.length > 0;
     if (fromHistory) {
       const owner = manager.calls.get(spec.results[0].id);
       if (
         owner?.key === key &&
-        hasPrefix(owner.history, spec.messages) &&
         spec.results.every((result) => manager.calls.get(result.id) === owner)
       ) {
         // Tool results continue the model turn that issued the calls.
-        return owner.begin({ ...spec, model: owner.spec.model }, init.signal);
+        const { model, system, effort, maxTokens, tools } = owner.spec;
+        return owner.begin({ ...spec, model, system, effort, maxTokens, tools }, signal, false, operation);
       }
       // History can restore context after reload, while live calls remain bound
       // to their original session.
@@ -732,25 +959,29 @@ export function createNativeBridge({
           "qoder_pool_busy",
           "All native Qoder session slots are busy.",
         );
-      session = new Session(manager, key, spec, uid, !!namedScope && !!manager.index);
+      session = new Session(manager, key, spec, uid, persistent, state);
+      session.namedScope = namedScope;
       session.starting = true;
       manager.sessions.set(key, session);
-      await session.start(init.signal);
+      await session.start(signal);
       session.starting = false;
     } else if (session.spec.model !== spec.model) {
       session.switching = true;
       try {
-        await session.switchModel(spec, init.signal);
-        return session.begin(spec, init.signal, fromHistory);
+        await session.switchModel(spec, signal);
+        return session.begin(spec, signal, fromHistory, operation);
       } finally {
         session.switching = false;
       }
     }
-    return session.begin(spec, init.signal, fromHistory);
+    return session.begin(spec, signal, fromHistory, operation);
   }
-  fetchNative.close = () => Promise.all([
-    ...manager.closing.values(),
-    ...Array.from(manager.sessions.values(), (session) => session.close()),
-  ]);
+  fetchNative.close = () => {
+    manager.closed = true;
+    return Promise.all([
+      ...manager.closing.values(),
+      ...Array.from(manager.sessions.values(), (session) => session.close()),
+    ]);
+  };
   return fetchNative;
 }
