@@ -15,6 +15,14 @@
 
 ## 断线恢复与重传
 
+DSH 可以通过 [会话请求头插件](integrations/dsh-magpie-session.mjs) 向本机 Magpie 发送稳定会话 ID。将插件的绝对文件 URL 加到 DSH profile 的 `cordis.patch.yml` 插入项。该插件使用 `llm-pi-ai/request-headers`，只处理本机 3425 端口，普通对话和工具回传携带原始 DSH 会话 ID；压缩请求使用独立的 `dsh-compaction:` 前缀，避免与主会话的活动工具轮冲突。新聊天使用自己的 ID，续聊保留同一 ID。
+
+```yaml
+- insert:
+    - id: magpie-session-identity
+      name: file:///your-checkout/integrations/dsh-magpie-session.mjs
+```
+
 - 使用具名会话。对同一轮的传输重试使用相同的 `Idempotency-Key` 和请求体。每个账号、聊天、系统提示、思考强度、输出预算与工具配置保留最近 32 个操作回执。已完成的重传返回 `qoder_turn_already_completed`，已失败的重传返回 `qoder_turn_already_failed` 和原错误码。调用端主动发起新操作时使用新键。
 - 如果返回 `qoder_turn_outcome_unknown`，用同一账号、会话和参数发送原请求，并加 `x-qoder-recovery: inspect`。响应提供最后完成位置、进行中轮、待核对的原工具调用 ID 和 SDK 查到的记录状态。检查请求不调用模型。
 - 如果断线发生在工具结果提交前，原调用 ID 和历史都匹配的结果可以继续作为历史。原进程还在时，工具结果直接交给原生查询。如果结果的提交状态仍不明，先查调用端和 Qoder 的记录。CLI 已保存的终止回复与调用端历史相符时，可以恢复原生会话再发下一轮。
