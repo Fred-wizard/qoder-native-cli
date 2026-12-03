@@ -22,6 +22,7 @@ const events=[],proof={provider:site,model,state,scope,clientRequests:0,toolExec
  startedAt:new Date().toISOString(),runtime:{node:process.versions.node,bun:process.versions.bun??null,executableSha256:createHash('sha256').update(await readFile(process.execPath)).digest('hex')},
  candidate:JSON.parse(await readFile(join(root,'package.json'),'utf8')).version,
  accountFingerprint:createHash('sha256').update(String(auth.uid)).digest('hex').slice(0,12),requestLog:[]};
+proof.queueUpdates=[];
 const trace=e=>events.push(Object.fromEntries(Object.entries(e).filter(([k])=>[
  'event','sessionId','nativeSessionId','operationId','attemptId','generation','phase','count','bytes','resumed','newMessages','replayedMessages','historicalMessages','addedMessages',
 ].includes(k))));
@@ -43,13 +44,36 @@ if(options.includes('--historical-image')){
 }
 const ask=async()=>{
  proof.clientRequests++;
- const encoded=JSON.stringify({model,messages,tools:[tool],max_tokens:512});
+ const encoded=JSON.stringify({model,messages,tools:[tool],max_tokens:512,stream:true});
  proof.requestLog.push({ordinal:proof.clientRequests,bytes:Buffer.byteLength(encoded),sha256:createHash('sha256').update(encoded).digest('hex')});
  const response=await bridge('http://example.invalid/v1/chat/completions',{
   headers,body:encoded,authorizeNativeModel,signal:AbortSignal.timeout(site==='qoder'?60000:90000)},auth);
- const body=await response.json();
- if(!response.ok||body.error)throw Object.assign(Error(body.error?.message??'Native probe failed'),{code:body.error?.code,status:response.status});
- return body.choices[0].message;
+ if(!response.ok){const body=await response.json();throw Object.assign(Error(body.error?.message??'Native probe failed'),{code:body.error?.code,status:response.status});}
+ assert.ok(response.headers.get('content-type')?.includes('text/event-stream'),'Expected the client streaming contract.');
+ let pending='',done=false,text='';const calls=new Map(),decoder=new TextDecoder();
+ const line=value=>{
+  if(value.startsWith(': qoder-cli queue ')){
+   const q=JSON.parse(value.slice(': qoder-cli queue '.length));
+   proof.queueUpdates.push(Object.fromEntries(Object.entries(q).filter(([key])=>['status','category','queue_count','queue_wait_elapsed_ms','queue_max_wait_ms','request_id'].includes(key))));
+   if(proof.queueUpdates.length>20)proof.queueUpdates.shift();
+  }
+  if(!value.startsWith('data: '))return;
+  const raw=value.slice(6);if(raw==='[DONE]'){done=true;return;}
+  const body=JSON.parse(raw);if(body.error)throw Object.assign(Error(body.error.message??'Native stream failed'),{code:body.error.code,status:body.error.status??null});
+  const delta=body.choices?.[0]?.delta;if(!delta)return;
+  if(typeof delta.content==='string')text+=delta.content;
+  for(const c of delta.tool_calls??[]){
+   const current=calls.get(c.index)??{id:'',type:'function',function:{name:'',arguments:''}};
+   if(c.id)current.id=c.id;
+   if(c.function?.name)current.function.name+=c.function.name;
+   if(c.function?.arguments)current.function.arguments+=c.function.arguments;
+   calls.set(c.index,current);
+  }
+ };
+ for await(const chunk of response.body){pending+=decoder.decode(chunk,{stream:true});const lines=pending.split('\n');pending=lines.pop();for(const value of lines)line(value.trimEnd());}
+ pending+=decoder.decode();if(pending.trim())line(pending.trimEnd());
+ assert.ok(done,'The stream ended without a completed response.');
+ return {role:'assistant',content:text,...calls.size&&{tool_calls:[...calls.values()]}};
 };
 try{
  if(site==='workbuddy-ai'){
@@ -92,4 +116,6 @@ try{
  proof.finishedAt=new Date().toISOString();proof.trace=events;
  await writeFile(output,JSON.stringify(proof,null,2));
  console.log(JSON.stringify({provider:site,model,verdict:proof.verdict,clientRequests:proof.clientRequests,toolExecutions:proof.toolExecutions,error:proof.error,output}));
+ await new Promise(resolve=>process.stdout.write('',resolve));
+ process.exit(process.exitCode??0);
 }

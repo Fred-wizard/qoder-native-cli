@@ -33,3 +33,5 @@ Use `--historical-image` only for a model that accepts image input. It adds a va
 8. Preserve the manifest, exact commit, dependency/runtime hashes, probe reports and any unverified capability in the release report.
 
 A source test pass is not an installed-artifact pass. An HTTP 200 is not a tool execution count or a native persistence acknowledgement. A queue, quota or authentication failure leaves the real generation probe unverified. Do not turn an unavailable upstream into a passing result.
+
+The probe records streamed queue feedback and requires a completed response. One-shot commands exit after managed queries close and their output is flushed. They do not invoke the SDK's global daemon-shutdown API or change its transport.

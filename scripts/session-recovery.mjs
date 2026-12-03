@@ -83,8 +83,12 @@ if (action === "inspect") {
       { type: "oauth", uid: options.uid },
     );
     console.log(await response.text());
+    if (!response.ok) process.exitCode = 1;
   } finally {
     await bridge.close();
   }
 } else
   throw Error("Use inspect, repair-writer, settle, reuse-results or restart");
+
+await new Promise((resolve) => process.stdout.write('', resolve));
+process.exit(process.exitCode ?? 0);
