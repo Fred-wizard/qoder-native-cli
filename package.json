@@ -1,6 +1,6 @@
 {
   "name": "qoder-native-cli",
-  "version": "0.1.0-preview.3",
+  "version": "0.1.0-preview.4",
   "description": "Official Qoder CLI sessions for Magpie with caller-owned tools",
   "type": "module",
   "main": "./opencode.mjs",

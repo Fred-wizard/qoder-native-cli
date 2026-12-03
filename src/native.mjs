@@ -12,7 +12,7 @@ import { packResponse, parseRequest } from "./wire.mjs";
 const require = createRequire(import.meta.url);
 const activeTimeout = 10 * 60_000;
 const idleTimeout = 5 * 60_000;
-const startupTimeout = 35_000;
+const startupTimeout = 60_000;
 const maxSessions = 12;
 const interruptTimeout = 1_000;
 
