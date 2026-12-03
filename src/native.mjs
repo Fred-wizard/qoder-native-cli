@@ -8,6 +8,7 @@ import { BridgeError, resultError } from "./errors.mjs";
 import { createCallerServers, relayName } from "./relay.mjs";
 import { createSessionIndex, defaultStateDir, isNativeSessionId } from "./session-index.mjs";
 import { packResponse, parseRequest } from "./wire.mjs";
+import { promptContent } from "./transcript.mjs";
 
 const require = createRequire(import.meta.url);
 const activeTimeout = 10 * 60_000;
@@ -548,26 +549,7 @@ class Session {
       const newMessages = this.history
         ? spec.messages.slice(this.history.length)
         : spec.messages;
-      let content = newMessages.at(-1).content;
-      if (fromHistory) {
-        content = [
-          {
-            type: "text",
-            text:
-              "Continue using the caller's transcript below. Earlier actions are historical. Use the completed tool results as context.\n" +
-              JSON.stringify(newMessages),
-          },
-        ];
-      } else if (newMessages.length > 1) {
-        content = [
-          {
-            type: "text",
-            text: "Previous messages are historical context. Continue from the final user message.\n" +
-              JSON.stringify(newMessages.slice(0, -1)),
-          },
-          ...content,
-        ];
-      }
+      const content = promptContent(newMessages, fromHistory);
       this.input.push({
         message: { type: "user", uuid: this.messageId, message: { role: "user", content },
           parent_tool_use_id: null, client_composed: true },
