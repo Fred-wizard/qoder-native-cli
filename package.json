@@ -1,6 +1,6 @@
 {
   "name": "qoder-native-cli",
-  "version": "0.1.0-preview.6",
+  "version": "0.1.0-preview.7",
   "description": "Official Qoder CLI sessions for Magpie with caller-owned tools",
   "type": "module",
   "main": "./opencode.mjs",
@@ -13,7 +13,8 @@
   "scripts": {
     "test": "node --test",
     "recovery": "node scripts/session-recovery.mjs",
-    "test:reliability": "node scripts/replay-reliability.mjs"
+    "test:reliability": "node scripts/replay-reliability.mjs",
+    "verify:artifact": "node scripts/verify-artifact.mjs"
   },
   "dependencies": {
     "@magpie-community/opencode-qoder-auth": "0.2.74",
