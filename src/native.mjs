@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import * as officialSdk from "@qoder-ai/qoder-agent-sdk";
 import { BridgeError, resultError } from "./errors.mjs";
 import { createCallerServers, relayName } from "./relay.mjs";
+import { createSessionIndex, defaultStateDir, isNativeSessionId } from "./session-index.mjs";
 import { packResponse, parseRequest } from "./wire.mjs";
 
 const require = createRequire(import.meta.url);
@@ -13,6 +14,7 @@ const activeTimeout = 10 * 60_000;
 const idleTimeout = 5 * 60_000;
 const startupTimeout = 35_000;
 const maxSessions = 12;
+const interruptTimeout = 1_000;
 
 function digest(value) {
   const canonical = JSON.stringify(value, (_, item) => {
@@ -42,6 +44,20 @@ function toolMismatch() {
   );
 }
 
+function completedToolRound(spec) {
+  const calls = spec.messages.findLast(
+    (message) => message.role === "assistant",
+  )?.calls;
+  if (calls?.length !== spec.results.length) return false;
+  const ids = new Set(spec.results.map((result) => result.id));
+  return (
+    ids.size === calls.length &&
+    calls.every(
+      (call) => typeof call.id === "string" && call.id.length > 0 && ids.delete(call.id),
+    )
+  );
+}
+
 function sdkContent(content) {
   return content.map((part) =>
     part.type === "image"
@@ -55,12 +71,13 @@ function sdkContent(content) {
 }
 
 class Session {
-  constructor(manager, key, spec, uid) {
+  constructor(manager, key, spec, uid, persistent) {
     Object.assign(this, {
       manager,
       key,
       spec,
       uid,
+      persistent,
       pending: new Map(),
       input: [],
       abortController: new AbortController(),
@@ -142,10 +159,12 @@ class Session {
     signal?.addEventListener("abort", cancel, { once: true });
     let timeout;
     try {
+      await this.manager.closing.get(this.key);
       if (signal?.aborted)
         throw new BridgeError(499, "cancelled", "Cancelled by the caller.");
       const { sdk } = this.manager;
-      const cwd = await this.manager.workspace();
+      const cwd = await this.manager.workspace(this.persistent);
+      if (this.persistent) await this.prepareHistory(cwd);
       if (this.closed)
         throw new BridgeError(499, "cancelled", "Cancelled by the caller.");
       this.query = sdk.query({
@@ -190,7 +209,8 @@ class Session {
           ),
           permissionMode: "default",
           asyncUserInteraction: false,
-          persistSession: false,
+          persistSession: this.persistent,
+          ...(this.nativeId && (this.resuming ? { resume: this.nativeId } : { sessionId: this.nativeId })),
           includePartialMessages: true,
           controlRequestTimeoutMs: idleTimeout + 30_000,
           canUseTool: async (name, input) =>
@@ -213,28 +233,7 @@ class Session {
             "Sign in to Qoder CLI with the same account selected in Magpie.",
           );
         }
-        const models = await this.query.getAvailableModels();
-        const model = models?.find(
-          (entry) =>
-            entry.value === this.spec.model && entry.isEnabled !== false,
-        );
-        if (!model)
-          throw new BridgeError(
-            404,
-            "qoder_model_unavailable",
-            "The requested model is unavailable in the signed-in Qoder CLI.",
-          );
-        if (
-          this.spec.effort &&
-          Array.isArray(model.reasoningEfforts) &&
-          !model.reasoningEfforts.includes(this.spec.effort)
-        ) {
-          throw new BridgeError(
-            400,
-            "unsupported_request",
-            "The requested reasoning effort is unavailable for this Qoder model.",
-          );
-        }
+        await this.checkModel(this.spec);
       })();
       await Promise.race([
         ready,
@@ -270,7 +269,85 @@ class Session {
     }
   }
 
-  begin(spec, signal) {
+  async prepareHistory(cwd) {
+    const state = await this.manager.index.completed(this.key);
+    const messages = this.spec.messages;
+    if (!this.spec.results.length && state && state.length < messages.length &&
+      digest(messages.slice(0, state.length)) === state.digest) {
+      const saved = await this.manager.sdk.getSessionInfo(state.sessionId, { dir: cwd });
+      if (saved?.sessionId === state.sessionId) {
+        this.nativeId = state.sessionId;
+        this.resuming = true;
+        this.history = messages.slice(0, state.length);
+        return;
+      }
+    }
+    this.nativeId = randomUUID();
+  }
+
+  async writeCheckpoint(completed) {
+    const write = this.manager.index.write(this.key, this.nativeId, completed);
+    this.indexWrite = write;
+    try {
+      await write;
+    } finally {
+      if (this.indexWrite === write) this.indexWrite = null;
+    }
+  }
+
+  async checkModel(spec) {
+    const models = await this.query.getAvailableModels();
+    const model = models?.find(
+      (entry) => entry.value === spec.model && entry.isEnabled !== false,
+    );
+    if (!model) {
+      throw new BridgeError(
+        404,
+        "qoder_model_unavailable",
+        "The requested model is unavailable in the signed-in Qoder CLI.",
+      );
+    }
+    if (
+      spec.effort &&
+      Array.isArray(model.reasoningEfforts) &&
+      !model.reasoningEfforts.includes(spec.effort)
+    ) {
+      throw new BridgeError(
+        400,
+        "unsupported_request",
+        "The requested reasoning effort is unavailable for this Qoder model.",
+      );
+    }
+  }
+
+  async switchModel(spec, signal) {
+    let switchIssued = false;
+    const cancelled = () => new BridgeError(499, "cancelled", "Cancelled by the caller.");
+    let onAbort;
+    try {
+      if (signal?.aborted) throw cancelled();
+      const aborted = new Promise((_, reject) => {
+        onAbort = () => reject(cancelled());
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      await Promise.race([this.checkModel(spec), aborted]);
+      if (signal?.aborted || this.closed) throw cancelled();
+      if (!this.spec.effort) {
+        switchIssued = true;
+        await Promise.race([this.query.setModel(spec.model), aborted]);
+      }
+    } catch (cause) {
+      // An unacknowledged control request can leave the model state ambiguous.
+      if (switchIssued) this.close();
+      throw cause instanceof BridgeError
+        ? cause
+        : new BridgeError(502, "qoder_model_switch_failed", "The Qoder SDK could not switch this session to the requested model.");
+    } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async begin(spec, signal, fromHistory = false) {
     if (signal?.aborted) {
       this.close();
       throw new BridgeError(499, "cancelled", "Cancelled by the caller.");
@@ -281,21 +358,23 @@ class Session {
         "qoder_session_busy",
         "The Qoder session cannot start another response.",
       );
-    const offered = [...this.pending.values()].filter((call) => call.sent);
-    const ids = new Set(spec.results.map((result) => result.id));
-    if (
-      spec.results.length &&
-      (ids.size !== spec.results.length ||
+    const resumeTools = spec.results.length > 0 && !fromHistory;
+    if (resumeTools) {
+      const offered = [...this.pending.values()].filter((call) => call.sent);
+      const ids = new Set(spec.results.map((result) => result.id));
+      if (
+        ids.size !== spec.results.length ||
         ids.size !== offered.length ||
-        offered.some((call) => !ids.has(call.id)))
-    ) {
-      throw toolMismatch();
+        offered.some((call) => !ids.has(call.id))
+      )
+        throw toolMismatch();
     }
-    const view = packResponse(spec, () => this.close());
+    this.spec = spec;
+    const view = packResponse(spec, () => this.close(true));
     this.view = view;
     this.signal = signal;
     this.cancelView = () =>
-      this.fail(new BridgeError(499, "cancelled", "Cancelled by the caller."));
+      this.fail(new BridgeError(499, "cancelled", "Cancelled by the caller."), true);
     signal?.addEventListener("abort", this.cancelView, { once: true });
     this.refreshDeadline();
     this.heartbeat = setInterval(
@@ -303,33 +382,65 @@ class Session {
       10_000,
     );
     this.heartbeat.unref();
-    if (spec.results.length) {
+    if (resumeTools) {
+      const lastResult = spec.results.at(-1);
       for (const result of spec.results) {
         const call = this.pending.get(result.id);
         this.pending.delete(result.id);
         this.manager.calls.delete(result.id);
+        const content = sdkContent(result.content);
+        if (result === lastResult && spec.resultContext.length) {
+          content.push(
+            {
+              type: "text",
+              text: "Additional context supplied by the caller for this tool round:",
+            },
+            ...sdkContent(spec.resultContext),
+          );
+        }
         call.reply({
-          content: sdkContent(result.content),
+          content,
           isError: result.isError,
         });
       }
       this.scheduleTools();
     } else {
+      if (this.persistent) {
+        try {
+          // A crash after dispatch must never make partial CLI history resumable.
+          await this.writeCheckpoint();
+        } catch {
+          this.close();
+          throw new BridgeError(502, "qoder_session_index_failed", "Could not record the native Qoder session before sending the prompt.");
+        }
+        if (this.closed || signal?.aborted) {
+          this.close();
+          throw new BridgeError(499, "cancelled", "Cancelled by the caller.");
+        }
+      }
       const newMessages = this.history
         ? spec.messages.slice(this.history.length)
         : spec.messages;
-      const content =
-        newMessages.length === 1 && newMessages[0].role === "user"
-          ? newMessages[0].content
-          : [
-              {
-                type: "text",
-                text:
-                  "Previous messages are historical context. Continue from the final user message.\n" +
-                  JSON.stringify(newMessages.slice(0, -1)),
-              },
-              ...newMessages.at(-1).content,
-            ];
+      let content = newMessages.at(-1).content;
+      if (fromHistory) {
+        content = [
+          {
+            type: "text",
+            text:
+              "Continue using the caller's transcript below. Earlier actions are historical. Use the completed tool results as context.\n" +
+              JSON.stringify(newMessages),
+          },
+        ];
+      } else if (newMessages.length > 1) {
+        content = [
+          {
+            type: "text",
+            text: "Previous messages are historical context. Continue from the final user message.\n" +
+              JSON.stringify(newMessages.slice(0, -1)),
+          },
+          ...content,
+        ];
+      }
       this.input.push({
         type: "user",
         message: { role: "user", content },
@@ -340,7 +451,6 @@ class Session {
       this.awaitingTools = false;
       this.partial = new Set();
     }
-    this.spec = spec;
     return view.response;
   }
 
@@ -364,7 +474,14 @@ class Session {
     try {
       for await (const item of this.query) {
         if (this.closed) return;
-        if (this.view) this.onEvent(item);
+        if (this.persistent && ((item.type === "system" && item.subtype === "init") || item.type === "result")) {
+          if (isNativeSessionId(item.session_id) && item.session_id.toLowerCase() !== this.nativeId.toLowerCase()) {
+            this.fail(new BridgeError(502, "qoder_session_mismatch", "Qoder CLI returned a different native session ID."));
+            return;
+          }
+          if (isNativeSessionId(item.session_id)) this.confirmedNativeId = true;
+        }
+        if (this.view) await this.onEvent(item);
       }
       if (!this.closed)
         this.fail(
@@ -390,19 +507,8 @@ class Session {
     const { event } = item;
     const view = this.view;
     this.refreshDeadline();
-    if (item.type === "system" && item.subtype === "model_queue_status") {
-      const queue = { status: item.status === "ready" ? "ready" : "queued" };
-      if (/^[a-z0-9_-]{1,24}$/i.test(item.queue_type ?? ""))
-        queue.category = item.queue_type;
-      for (const key of [
-        "queue_count",
-        "queue_wait_elapsed_ms",
-        "queue_max_wait_ms",
-      ]) {
-        if (Number.isSafeInteger(item[key])) queue[key] = item[key];
-      }
-      view.comment("qoder-cli queue " + JSON.stringify(queue));
-    }
+    if (item.type === "system" && item.subtype === "model_queue_status")
+      this.updateQueue(item);
     if (item.type === "stream_event" && event?.type === "content_block_delta") {
       const delta = event.delta;
       if (delta?.type === "signature_delta") view.signature(delta.signature);
@@ -424,8 +530,11 @@ class Session {
       this.partial.clear();
     }
     if (item.type !== "result") return;
-    if (item.is_error || item.subtype !== "success")
-      return this.fail(resultError(item));
+    if (item.is_error || item.subtype !== "success") {
+      const error = resultError(item);
+      if (this.queuedStatus) error.queue = this.queuedStatus;
+      return this.fail(error);
+    }
     if (this.pending.size)
       return this.fail(
         new BridgeError(
@@ -437,12 +546,40 @@ class Session {
     if (!view.text) view.delta("text", item.result);
     view.usage(item.usage);
     this.awaitingTools = false;
-    this.finish(item.stop_reason === "max_tokens" ? "length" : "stop");
+    return this.finish(item.stop_reason === "max_tokens" ? "length" : "stop");
   }
 
-  finish(reason) {
+  updateQueue(item) {
+    if (item.status !== "queued" && item.status !== "ready") return;
+    const queue = { status: item.status };
+    if (typeof item.queue_type === "string" && /^[a-z0-9_-]{1,24}$/i.test(item.queue_type))
+      queue.category = item.queue_type;
+    for (const key of ["queue_count", "queue_wait_elapsed_ms", "queue_max_wait_ms"]) {
+      if (Number.isSafeInteger(item[key]) && item[key] >= 0) queue[key] = item[key];
+    }
+    for (const key of ["request_id", "request_set_id"]) {
+      if (typeof item[key] === "string" && /^[a-z0-9_-]{1,96}$/i.test(item[key])) queue[key] = item[key];
+    }
+    this.view.comment("qoder-cli queue " + JSON.stringify(queue));
+
+    this.queuedStatus = queue.status === "queued" ? queue : null;
+  }
+
+  async finish(reason) {
     const view = this.view;
     this.history = [...this.spec.messages, view.assistant()];
+    if (this.persistent && this.confirmedNativeId && reason !== "tool_calls") {
+      try {
+        await this.writeCheckpoint({
+          length: this.history.length,
+          digest: digest(this.history),
+        });
+      } catch {
+        // A failed checkpoint must not hide an already completed response.
+        console.warn("Qoder native session checkpoint could not be saved.");
+      }
+      if (this.closed) return;
+    }
     this.releaseView();
     view.finish(reason);
     this.expiry = setTimeout(() => this.close(), idleTimeout);
@@ -450,19 +587,20 @@ class Session {
   }
 
   releaseView() {
+    this.queuedStatus = null;
     clearTimeout(this.expiry);
     clearInterval(this.heartbeat);
     this.signal?.removeEventListener("abort", this.cancelView);
     this.view = null;
   }
 
-  fail(error) {
+  fail(error, interrupt = false) {
     this.view?.error(error);
-    this.close();
+    this.close(interrupt);
   }
 
-  close() {
-    if (this.closed) return;
+  close(interrupt = false) {
+    if (this.closed) return this.closeTask;
     this.closed = true;
     this.releaseView();
     clearTimeout(this.toolTimer);
@@ -477,13 +615,37 @@ class Session {
     if (this.manager.sessions.get(this.key) === this)
       this.manager.sessions.delete(this.key);
     this.wake?.();
+    const task = this.closeQuery(interrupt);
+    this.manager.closing.set(this.key, task);
+    this.closeTask = task.finally(() => {
+      if (this.manager.closing.get(this.key) === task) this.manager.closing.delete(this.key);
+    });
+    return this.closeTask;
+  }
+
+  async closeQuery(interrupt) {
+    if (interrupt && this.query?.interrupt) {
+      let timer;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => this.query.interrupt()),
+          new Promise((resolve) => { timer = setTimeout(resolve, interruptTimeout); }),
+        ]);
+      } catch {
+        // Abort still closes a runtime that cannot acknowledge interrupt.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     this.abortController.abort();
-    void this.query?.close().catch(() => {});
+    await this.query?.close().catch(() => {});
+    await this.indexWrite?.catch(() => {});
   }
 }
 
 export function createNativeBridge({
   sdk = officialSdk,
+  stateDir = defaultStateDir,
   cli = () =>
     join(
       dirname(require.resolve("@qoder-ai/qodercli/package.json")),
@@ -494,10 +656,13 @@ export function createNativeBridge({
   let workspace;
   const manager = {
     sdk,
+    index: stateDir ? createSessionIndex(stateDir) : null,
     cli,
     sessions: new Map(),
+    closing: new Map(),
     calls: new Map(),
-    workspace: () => (workspace ??= mkdtemp(join(tmpdir(), "qoder-native-"))),
+    workspace: (persistent) => persistent ? manager.index.workspace()
+      : (workspace ??= mkdtemp(join(tmpdir(), "qoder-native-"))),
   };
   async function fetchNative(url, init, auth) {
     const uid =
@@ -509,39 +674,47 @@ export function createNativeBridge({
         "Select a Qoder account signed in to both Magpie and Qoder CLI.",
       );
     const spec = parseRequest(url, init.body);
-    const scope =
+    const namedScope =
       init.headers.get("x-magpie-qoder-session") ||
       init.headers.get("x-magpie-session") ||
-      init.headers.get("x-session-id") ||
-      digest([spec.system, spec.messages[0]]);
+      init.headers.get("x-session-id");
+    const scope = namedScope || digest([spec.model, spec.system, spec.messages[0]]);
     const key = digest([
       uid,
       scope,
-      spec.model,
       spec.system,
       spec.effort,
       spec.maxTokens,
       spec.tools,
     ]);
-    if (spec.results.length) {
-      const session = manager.calls.get(spec.results[0].id);
+    let session = manager.sessions.get(key);
+    const fromHistory = spec.results.length > 0;
+    if (fromHistory) {
+      const owner = manager.calls.get(spec.results[0].id);
       if (
-        !session ||
-        session.key !== key ||
-        !hasPrefix(session.history, spec.messages) ||
-        spec.results.some((result) => manager.calls.get(result.id) !== session)
+        owner?.key === key &&
+        hasPrefix(owner.history, spec.messages) &&
+        spec.results.every((result) => manager.calls.get(result.id) === owner)
+      ) {
+        // Tool results continue the model turn that issued the calls.
+        return owner.begin({ ...spec, model: owner.spec.model }, init.signal);
+      }
+      // History can restore context after reload, while live calls remain bound
+      // to their original session.
+      if (
+        session ||
+        spec.results.some((result) => manager.calls.has(result.id)) ||
+        !completedToolRound(spec)
       )
         throw toolMismatch();
-      return session.begin(spec, init.signal);
     }
-    if (spec.messages.at(-1).role !== "user")
+    if (!fromHistory && spec.messages.at(-1).role !== "user")
       throw new BridgeError(
         400,
         "unsupported_request",
         "A Qoder request must end in user input or pending tool results.",
       );
-    let session = manager.sessions.get(key);
-    if (session?.starting || session?.view || session?.awaitingTools) {
+    if (session?.starting || session?.switching || session?.view || session?.awaitingTools) {
       throw new BridgeError(
         409,
         "qoder_session_busy",
@@ -559,16 +732,25 @@ export function createNativeBridge({
           "qoder_pool_busy",
           "All native Qoder session slots are busy.",
         );
-      session = new Session(manager, key, spec, uid);
+      session = new Session(manager, key, spec, uid, !!namedScope && !!manager.index);
       session.starting = true;
       manager.sessions.set(key, session);
       await session.start(init.signal);
       session.starting = false;
+    } else if (session.spec.model !== spec.model) {
+      session.switching = true;
+      try {
+        await session.switchModel(spec, init.signal);
+        return session.begin(spec, init.signal, fromHistory);
+      } finally {
+        session.switching = false;
+      }
     }
-    return session.begin(spec, init.signal);
+    return session.begin(spec, init.signal, fromHistory);
   }
-  fetchNative.close = () => {
-    for (const session of manager.sessions.values()) session.close();
-  };
+  fetchNative.close = () => Promise.all([
+    ...manager.closing.values(),
+    ...Array.from(manager.sessions.values(), (session) => session.close()),
+  ]);
   return fetchNative;
 }

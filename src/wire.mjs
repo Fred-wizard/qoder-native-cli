@@ -211,9 +211,16 @@ export function parseRequest(url, raw) {
     (!Number.isSafeInteger(maxTokens) || maxTokens < 1)
   )
     throw invalid("Invalid maximum output token limit.");
-  const results = [];
-  for (let i = messages.length - 1; i >= 0 && messages[i].role === "tool"; i--)
-    results.unshift(messages[i]);
+  // The caller can insert user context around the results of the current round.
+  const latestRound = messages.slice(
+    messages.findLastIndex((message) => message.role === "assistant") + 1,
+  );
+  const results = latestRound.filter((message) => message.role === "tool");
+  const resultContext = results.length
+    ? latestRound
+        .filter((message) => message.role === "user")
+        .flatMap((message) => message.content)
+    : [];
   return {
     wire,
     model: body.model,
@@ -224,6 +231,7 @@ export function parseRequest(url, raw) {
     tools,
     effort,
     results,
+    resultContext,
     maxTokens,
   };
 }

@@ -6,7 +6,8 @@ export class BridgeError extends Error {
 }
 
 export function publicError(error) {
-  return { type: error.type, code: error.code, message: error.message };
+  return { type: error.type, code: error.code, message: error.message,
+    ...(error.queue && { queue: error.queue }) };
 }
 
 export function resultError(result) {
