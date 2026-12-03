@@ -6,6 +6,7 @@ import {
   readdir,
   realpath,
   rename,
+  stat,
   unlink,
   writeFile,
 } from "node:fs/promises";
@@ -35,6 +36,62 @@ async function read(path) {
   } catch (e) {
     if (e.code === "ENOENT") return null;
     throw e;
+  }
+}
+async function readResult(path, digest) {
+  let raw;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw fail(
+      "qoder_tool_receipt_corrupt",
+      "A stored result payload is not valid JSON.",
+    );
+  }
+  if (fingerprint(value) !== digest)
+    throw fail(
+      "qoder_tool_receipt_corrupt",
+      "A stored result payload failed its digest check.",
+    );
+  return value;
+}
+async function inspectResult(dir, receipt, includeResult) {
+  if (!receipt.resultRef) return { resultEvidence: { status: "not_recorded" } };
+  const path = join(dir, "results", receipt.resultRef + ".json");
+  try {
+    if (includeResult) {
+      const result = await readResult(path, receipt.resultDigest);
+      return {
+        result,
+        resultEvidence: { status: result === null ? "missing" : "verified" },
+      };
+    }
+    const info = await stat(path);
+    if (!info.isFile())
+      return { resultEvidence: { status: "unavailable", code: "not_a_file" } };
+    return { resultEvidence: { status: "present_unverified" } };
+  } catch (error) {
+    if (error.code === "ENOENT")
+      return { resultEvidence: { status: "missing" } };
+    if (error.code === "qoder_tool_receipt_corrupt")
+      return {
+        ...(includeResult && { result: null }),
+        resultEvidence: { status: "corrupt", code: error.code },
+      };
+    return {
+      ...(includeResult && { result: null }),
+      resultEvidence: {
+        status: "unavailable",
+        code: error.code ?? "read_failed",
+      },
+    };
   }
 }
 async function replace(path, value) {
@@ -132,10 +189,7 @@ export function createReliabilityStore(root) {
         ...metadata,
         ...(resultRef && { resultRef }),
         ...(includeResults && { args }),
-        ...(includeResults &&
-          resultRef && {
-            result: await read(join(dir, "results", resultRef + ".json")),
-          }),
+        ...(await inspectResult(dir, item, includeResults)),
       });
     }
     let roundNames = [];
@@ -446,18 +500,20 @@ export function createReliabilityStore(root) {
                 "qoder_tool_receipt_conflict",
                 "The same tool ID was returned with different content.",
               );
-            prepared.push({ path, receipt, value, resultDigest });
+            const resultPath = join(dir, "results", resultDigest + ".json");
+            const existingResult = await readResult(resultPath, resultDigest);
+            prepared.push({
+              path,
+              receipt,
+              value,
+              resultDigest,
+              resultPath,
+              existingResult,
+            });
           }
           for (const p of prepared) {
+            if (p.existingResult === null) await replace(p.resultPath, p.value);
             if (p.receipt.resultDigest) continue;
-            const resultPath = join(dir, "results", p.resultDigest + ".json");
-            const old = await read(resultPath);
-            if (old && fingerprint(old) !== p.resultDigest)
-              throw fail(
-                "qoder_tool_receipt_corrupt",
-                "A stored result payload failed its digest check.",
-              );
-            if (!old) await replace(resultPath, p.value);
             await replace(p.path, {
               ...p.receipt,
               resultDigest: p.resultDigest,
@@ -476,19 +532,26 @@ export function createReliabilityStore(root) {
       async forwarded(id) {
         return lease.run(async () => {
           const path = join(dir, "receipts", fingerprint(id) + ".json");
-          const receipt = await read(path);
+          const receipt = checkedReceipt(await read(path), key);
           if (!receipt?.resultDigest)
             throw fail(
               "qoder_tool_receipt_missing",
               "Persist the result before forwarding it.",
             );
-          if (receipt.phase === "acknowledged") return;
+          const payload = await inspectResult(dir, receipt, true);
+          // This records a local delivery fact, even if recovery bytes were lost later.
+          if (receipt.phase === "acknowledged")
+            return {
+              phase: receipt.phase,
+              resultEvidence: payload.resultEvidence,
+            };
           await replace(path, {
             ...receipt,
             phase: "forwarded",
             forwardedAt: new Date().toISOString(),
             nativeAck: null,
           });
+          return { phase: "forwarded", resultEvidence: payload.resultEvidence };
         });
       },
       async confirm(operationId, evidence) {
@@ -542,7 +605,10 @@ export function createReliabilityStore(root) {
         return {
           ...r,
           ...(r.resultRef && {
-            result: await read(join(dir, "results", r.resultRef + ".json")),
+            result: await readResult(
+              join(dir, "results", r.resultRef + ".json"),
+              r.resultDigest,
+            ),
           }),
         };
       }),
