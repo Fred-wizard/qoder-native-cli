@@ -7,8 +7,14 @@
   "exports": "./opencode.mjs",
   "license": "MIT",
   "repository": "git+https://github.com/Fred-wizard/qoder-native-cli.git",
-  "engines": {"node": ">=22"},
-  "scripts": {"test": "node --test"},
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "recovery": "node scripts/session-recovery.mjs",
+    "test:reliability": "node scripts/replay-reliability.mjs"
+  },
   "dependencies": {
     "@magpie-community/opencode-qoder-auth": "0.2.74",
     "@modelcontextprotocol/sdk": "1.32.2",

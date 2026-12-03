@@ -11,7 +11,7 @@
 - 思考和正文分别输出。流式请求通过 SSE 注释接收官方 `queued` 和 `ready` 事件，失败保留 SDK 的错误码和错误说明。
 - 有客户端会话标识的对话开启官方 CLI 本机持久化。插件重载或进程关闭后，会核对已完成轮次的历史指纹和 CLI 会话记录，再按原生 ID 恢复，只提交新增消息。
 - 桥接索引分别保存最后完成轮和进行中轮。索引写入 `$XDG_STATE_HOME/magpie/qoder-native-cli`，默认位置为 `~/.local/state/magpie/qoder-native-cli`。索引包含原生会话 ID、历史指纹、轮次阶段和工具调用 ID。Qoder CLI 在本机保存对话正文。
-- 旧版索引中的完成记录仍可恢复。旧版进行中记录缺少轮次和工具 ID，升级后以客户端提供的历史恢复上下文。
+- 旧版索引中的完成记录仍可恢复。旧版进行中记录缺少轮次、配置或工具证据时，升级后保留待核对状态，不把缺字段当作没有执行。
 
 ## 断线恢复与重传
 
@@ -23,18 +23,22 @@ DSH 可以通过 [会话请求头插件](integrations/dsh-magpie-session.mjs) �
       name: file:///your-checkout/integrations/dsh-magpie-session.mjs
 ```
 
-- 使用具名会话。对同一轮的传输重试使用相同的 `Idempotency-Key` 和请求体。每个账号、聊天、系统提示、思考强度、输出预算与工具配置保留最近 32 个操作回执。已完成的重传返回 `qoder_turn_already_completed`，已失败的重传返回 `qoder_turn_already_failed` 和原错误码。调用端主动发起新操作时使用新键。
+- 使用具名会话。对同一轮的传输重试使用相同的 `Idempotency-Key` 和请求体。每个具名账号与聊天保留最近 32 个操作回执；相同操作键必须携带相同请求，运行配置不再改变逻辑聊天归属。已完成的重传返回 `qoder_turn_already_completed`，已失败的重传返回 `qoder_turn_already_failed` 和原错误码。调用端主动发起新操作时使用新键。
 - 如果返回 `qoder_turn_outcome_unknown`，用同一账号、会话和参数发送原请求，并加 `x-qoder-recovery: inspect`。响应提供最后完成位置、进行中轮、待核对的原工具调用 ID 和 SDK 查到的记录状态。检查请求不调用模型。
 - 如果断线发生在工具结果提交前，原调用 ID 和历史都匹配的结果可以继续作为历史。原进程还在时，工具结果直接交给原生查询。如果结果的提交状态仍不明，先查调用端和 Qoder 的记录。CLI 已保存的终止回复与调用端历史相符时，可以恢复原生会话再发下一轮。
-- 确认需要从最后完成轮另起原生查询时，发送一条新的用户消息，带 `x-qoder-recovery: restart` 和检查结果中的 `x-qoder-recovery-message-id`。请求历史要匹配最后完成轮，使用新的幂等键。桥接不会代替客户端重复执行待核对的工具动作。
+- 确认需要从最后完成轮另起原生查询时，发送一条新的用户消息，带 `x-qoder-recovery: restart`、检查结果中的 `x-qoder-recovery-message-id` 和 `x-qoder-recovery-generation`。有未核对工具的轮次不能直接 restart。请求历史要匹配最后完成轮，使用新的幂等键。桥接不会代替客户端重复执行待核对的工具动作。
 - 设置 `MAGPIE_QODER_TRACE=1` 可记录 SDK 提交、附带历史消息数量、恢复、重复抑制和待核对事件。事件包含状态、计数及原生标识，正文和凭证不写入追踪。
+
+完整状态表、独立回执账本、配置快照、只读 inspect、条件恢复及受控升级规则见 [会话生命周期](docs/session-lifecycle.md)。历史图片保持原生图片块。结果摘要冲突、代次变化和不同旧索引中的未结算操作会在生成前被拒绝，保留原始证据。
+
+运行 `npm run test:reliability` 可回放固定种子、历史图像帧及跨进程故障。运行 `node scripts/measure-reliability.mjs` 可输出离线 SDK 合同的提交、恢复和工具次数。该计数不是官方 CLI 的完整 HTTP 请求数。
 
 ## 本地安装
 
 需要 Node.js 22 或更新版本、Magpie，以及用同一个国际版 Qoder 账号登录 CLI 和 Magpie。安装依赖、运行测试，再将本地目录加入 Magpie。
 
 ```powershell
-npm ci
+npm install
 npm test
 magpie plugin add (Get-Location).Path
 magpie plugin use (Get-Location).Path qoder
@@ -44,7 +48,7 @@ magpie plugin use (Get-Location).Path qoder
 
 ## 验证状态
 
-自动化测试覆盖工具回传、同会话切模、重启后增量续聊、账号校验和官方排队事件。已用真实 CLI 验证原生会话落盘、按同一 ID 恢复、恢复后切模，以及本地 MCP 工具调用和结果返回。`qmodel_latest` 实测仍处于上游 `p4`，真实模型发起的两轮工具往返待放行后验证。
+自动化测试覆盖工具回传、同会话切模、重启后增量续聊、账号校验和官方排队事件。已用真实 CLI 验证原生会话落盘、按同一 ID 恢复、恢复后切模，以及本地 MCP 工具调用和结果返回。之前的 `qmodel_latest` 探针曾返回上游 `p4`。这属于历史探针结果，不能代表当前模型或账号状态；新架构的真实上游验收以发布产物附带的探针报告为准。
 
 `npm test` 还包含 Codex 和 DSH 对应的桥接协议用例，以及发送前、工具执行后回传前和完成记录写入前三类断线用例。设置 `QODER_BASELINE_ENTRY` 指向旧版 `src/native.mjs`，运行 `node --test --test-name-pattern 'closed-session retry' test/contract.test.mjs`，可比较同一脚本发送给 SDK 的消息、重复提交和带旧历史的次数。
 

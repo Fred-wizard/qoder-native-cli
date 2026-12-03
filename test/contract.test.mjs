@@ -150,6 +150,7 @@ function ask(
     operation,
     recovery,
     recoveryMessageId,
+    recoveryGeneration,
     tools = false,
     stream = true,
   } = {},
@@ -158,6 +159,7 @@ function ask(
   if (operation) headers.set("Idempotency-Key", operation);
   if (recovery) headers.set("x-qoder-recovery", recovery);
   if (recoveryMessageId) headers.set("x-qoder-recovery-message-id", recoveryMessageId);
+  if (recoveryGeneration) headers.set("x-qoder-recovery-generation", recoveryGeneration);
   const path = wire === "messages" ? "/v1/messages" : "/v1/chat/completions";
   const controls =
     wire === "messages"
@@ -602,12 +604,12 @@ test(
         after,
         [
           initial,
-          { ...offered, content: "Edited tool history" },
+          { ...offered, tool_calls: offered.tool_calls.map(call => ({ ...call, function: { ...call.function, arguments: JSON.stringify({ path: "different-input.txt" }) } })) },
           completedOutsideBridge,
         ],
         { tools: true, operation: "edited-result-delivery", stream: false },
       ),
-      { code: "qoder_turn_outcome_unknown" },
+      { code: "qoder_tool_receipt_conflict" },
     );
     const resumed = await assistant(
       after,
@@ -746,7 +748,7 @@ test("explicit recovery can restart an unresolved chat after verifying its messa
   await assert.rejects(ask(bridge, next), { code: "qoder_turn_outcome_unknown" });
   const status = await (await ask(bridge, next, { recovery: "inspect" })).json();
   await assert.rejects(ask(bridge, next, { recovery: "restart", recoveryMessageId: "wrong" }), { code: "qoder_recovery_conflict" });
-  const response = await ask(bridge, next, { recovery: "restart", recoveryMessageId: status.inFlight.messageId,
+  const response = await ask(bridge, next, { recovery: "restart", recoveryMessageId: status.inFlight.messageId, recoveryGeneration: status.inFlight.generation,
     operation: "new", stream: false });
   assert.equal((await response.json()).choices[0].message.content, "Recovered");
   assert.deepEqual(backend.inputs.map(({ text }) => text), ["Initial request", "New request after checking"]);
